@@ -59,6 +59,14 @@ window.__ModuleLoader__.load({
     const policyOf = value => (value === 'allow' || value === 'deny' ? value : 'ask')
     const labelOf = value => (POLICY.find(([key]) => key === policyOf(value)) ?? POLICY[1])[1]
 
+    // Per-session override stored on the Host, keyed by session id.
+    const SESSION_WRITABLE = ['mode', 'shellMode', 'allowLocal', 'askTimeoutMs', 'onTimeout', 'purposes']
+    const effectiveFor = (value, sessionId) => {
+      if (!value || sessionId === undefined || sessionId === null) return value
+      const override = value.sessionOverrides?.[String(sessionId)]
+      return override ? { ...value, ...override } : value
+    }
+
     const TIMEOUTS = [
       ['15000', '15 秒'], ['30000', '30 秒'], ['60000', '1 分钟'],
       ['180000', '3 分钟'], ['600000', '10 分钟'],
@@ -108,28 +116,55 @@ window.__ModuleLoader__.load({
       warn: { fontSize: 12, color: 'rgb(230,160,60)', marginTop: 8 },
     }
 
-    function ConsentToggle() {
+    function ConsentToggle(props) {
       const [value, error] = useStore()
-      const mode = policyOf(value?.mode)
-      const shellMode = policyOf(value?.shellMode)
+      // session scope: the renderer injects sessionId for session-scoped slots.
+      const sessionId = props?.sessionId
+      const effective = effectiveFor(value, sessionId)
+      const mode = policyOf(effective?.mode)
+      const shellMode = policyOf(effective?.shellMode)
       const on = mode !== 'allow' || shellMode !== 'allow'
+      const override = value?.sessionOverrides?.[String(sessionId)]
+      const scoped = override != null
       const title = value
-        ? `工具 ${labelOf(mode)} · 命令行 ${labelOf(shellMode)}；本次已询问 ${value?.stats?.asked ?? 0} 次。点击${on ? '关闭' : '开启'}联网审查。`
+        ? (scoped
+          ? `本会话覆盖：工具 ${labelOf(mode)} · 命令行 ${labelOf(shellMode)}。点击循环切换，长按/双击恢复跟随默认。`
+          : `工具 ${labelOf(mode)} · 命令行 ${labelOf(shellMode)}；本次已询问 ${value?.stats?.asked ?? 0} 次。点击开启本会话审查。`)
         : (error || '正在读取联网审查状态…')
-      const flip = useCallback(() => {
-        const next = on ? 'allow' : 'ask'
-        store.patch({ mode: next, shellMode: next })
-      }, [on])
+      const cycle = useCallback(() => {
+        if (sessionId === undefined || sessionId === null) {
+          // No session context (should not happen): fall back to the global toggle.
+          const next = on ? 'allow' : 'ask'
+          store.patch({ mode: next, shellMode: next })
+          return
+        }
+        const id = String(sessionId)
+        const current = value?.sessionOverrides?.[id]
+        const curMode = policyOf(current?.mode ?? value?.mode)
+        const curShell = policyOf(current?.shellMode ?? value?.shellMode)
+        const following = current == null || (curMode === policyOf(value?.mode) && curShell === policyOf(value?.shellMode))
+        // Cycle: follow default → this session ask → this session allow → this session deny → follow default.
+        const nextFollowing = following ? { mode: 'ask', shellMode: 'ask' }
+          : curMode !== 'allow' ? { mode: 'allow', shellMode: curShell === 'ask' ? 'allow' : curShell }
+          : { mode: 'deny', shellMode: 'deny' }
+        store.patch({ sessionId: id, override: following ? nextFollowing : null })
+      }, [value, on, sessionId])
+      const reset = useCallback(() => {
+        if (sessionId === undefined || sessionId === null) return
+        store.patch({ sessionId: String(sessionId), override: null })
+      }, [sessionId])
       return h('button', {
         type: 'button',
-        onClick: flip,
+        onClick: cycle,
+        onDoubleClick: reset,
         title,
-        style: S.pill(on),
-        'aria-pressed': on,
+        style: S.pill(on || scoped),
+        'aria-pressed': on || scoped,
       },
-        h('span', { style: S.dot(on) }),
+        h('span', { style: S.dot(on || scoped) }),
         h('span', null, '联网审查'),
-        h('span', { style: { opacity: on ? 0.85 : 0.55 } }, on ? '开' : '关'),
+        h('span', { style: { opacity: on || scoped ? 0.85 : 0.55 } },
+          scoped ? (on ? '会话开' : '会话关') : (on ? '开' : '关')),
       )
     }
 
@@ -173,6 +208,7 @@ window.__ModuleLoader__.load({
       }
       const set = patch => store.patch(patch)
       const stats = value.stats ?? {}
+      const overrides = value.sessionOverrides ?? {}
       return h('div', { style: S.page },
         h('div', { style: S.h1 }, '联网审查'),
 
@@ -199,6 +235,28 @@ window.__ModuleLoader__.load({
                 }),
                 style: S.textarea,
               })),
+          )),
+
+        h('div', { style: S.group },
+          h('div', { style: S.groupTitle }, '本会话覆盖'),
+          h('div', null,
+            h(Row, {
+              name: '会话覆盖列表',
+              hint: '在会话输入框旁点击「联网审查」开关可为本会话单独设置；这里是全部覆盖，删除后该会话恢复使用上面的默认配置。',
+            },
+              h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6, alignItems: 'stretch' } },
+                Object.keys(overrides).length === 0
+                  ? h('div', { style: { fontSize: 12, opacity: 0.55 } }, '没有会话覆盖。')
+                  : Object.entries(overrides).map(([id, ov]) => h('div', {
+                    key: id,
+                    style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 },
+                  },
+                    h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: id },
+                      id.slice(0, 12) + '…：工具 ' + labelOf(ov.mode) + ' · 命令行 ' + labelOf(ov.shellMode)),
+                    h('button', {
+                      type: 'button', style: S.select, onClick: () => set({ sessionId: id, override: null }),
+                    }, '删除'),
+                  )))),
           )),
 
         h('div', { style: S.group },

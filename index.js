@@ -8,7 +8,9 @@ export const inject = ['tools', 'userQuestions']
 
 const STATE_DIR = join(homedir(), '.dsh', 'net-consent')
 const STATE_FILE = join(STATE_DIR, 'state.json')
+const SESSIONS_FILE = join(STATE_DIR, 'sessions.json')
 const AUDIT_DIR = join(STATE_DIR, 'audit')
+const MAX_SESSION_OVERRIDES = 100
 
 const POLICIES = ['allow', 'ask', 'deny']
 const LEGACY_POLICY = { off: 'allow', observe: 'allow' }
@@ -45,6 +47,10 @@ const WRITABLE = [
   'mode', 'shellMode', 'allowLocal', 'askTimeoutMs', 'onTimeout',
   'audit', 'auditRetentionDays', 'allowlist', 'purposes',
 ]
+
+// Per-session override keys: policy layers plus the ask-card behaviour that
+// a single session may want different from the global default.
+const SESSION_WRITABLE = ['mode', 'shellMode', 'allowLocal', 'askTimeoutMs', 'onTimeout', 'purposes']
 
 const NET_TOOL = /(^web_(fetch|search)$)|(^fetch$)|(^http_)|(browser|playwright|puppeteer|websearch|search_web|selenium|chrome_|navigate)/i
 
@@ -245,6 +251,42 @@ async function saveState(state) {
   } catch { return false }
 }
 
+async function loadSessionOverrides() {
+  try {
+    const raw = JSON.parse(await readFile(SESSIONS_FILE, 'utf8'))
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  } catch { return {} }
+}
+
+async function saveSessionOverrides(map) {
+  try {
+    await mkdir(STATE_DIR, { recursive: true })
+    await writeFile(SESSIONS_FILE, JSON.stringify(map, null, 2), 'utf8')
+    return true
+  } catch { return false }
+}
+
+function sanitizeSessionOverride(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const next = {}
+  for (const key of SESSION_WRITABLE) {
+    if (!(key in raw)) continue
+    const value = raw[key]
+    if (key === 'mode' || key === 'shellMode') {
+      const mapped = LEGACY_POLICY[value] ?? value
+      if (POLICIES.includes(mapped)) next[key] = mapped
+    } else if (key === 'askTimeoutMs') {
+      const ms = Math.round(Number(value))
+      if (Number.isFinite(ms) && ms >= 5000 && ms <= 600000) next[key] = ms
+    } else if (key === 'onTimeout') {
+      if (value === 'allow' || value === 'deny') next[key] = value
+    } else {
+      next[key] = value !== false
+    }
+  }
+  return Object.keys(next).length > 0 ? next : null
+}
+
 function migrate(raw) {
   const state = { ...(raw ?? {}) }
   let changed = false
@@ -275,34 +317,49 @@ const VERSION_PROMISE = readFile(new URL('./package.json', import.meta.url), 'ut
 export const _test = {
   classify, hostsIn, isPrivateHost, purposeOf, DEFAULTS, normalizePolicy,
   allowlisted, isHostEntry, hostAllowed, toolMatches, commandMatches, migrate,
+  sanitizeSessionOverride, SESSION_WRITABLE,
 }
 
 export function apply(ctx, config) {
   let stored = {}
+  let sessionOverrides = {}
   let version = '0.0.0'
   let lastPrune = 0
-  const ready = Promise.all([loadState(), VERSION_PROMISE]).then(async ([raw, tag]) => {
+  const ready = Promise.all([loadState(), loadSessionOverrides(), VERSION_PROMISE]).then(async ([raw, rawSessions, tag]) => {
     const migrated = migrate(raw)
     stored = migrated.state
     if (migrated.changed) void saveState(stored)
+    const clean = {}
+    for (const [id, value] of Object.entries(rawSessions ?? {})) {
+      const override = sanitizeSessionOverride(value)
+      if (override) clean[id] = override
+    }
+    sessionOverrides = clean
     version = tag || '0.0.0'
     void pruneAudit(cfg().auditRetentionDays)
     lastPrune = Date.now()
   })
   const cfg = () => ({ ...DEFAULTS, ...(config ?? {}), ...stored })
 
+  // Effective config for one session: defaults < panel (global) < session override.
+  const cfgFor = (sessionId) => {
+    const base = cfg()
+    const override = sessionId === undefined ? undefined : sessionOverrides[String(sessionId)]
+    return override ? { ...base, ...override } : base
+  }
+
   const grants = new Map()
   const inFlight = new Set()
   const stats = { asked: 0, allowed: 0, denied: 0 }
   let lastAgent = null
 
-  async function judge({ tool, target, hosts, command, preview, purpose, signal, callId }) {
+  async function judge({ tool, target, hosts, command, preview, purpose, signal, callId, effective }) {
     let decision = 'allowed'
     let via = 'once'
     let custom = ''
 
-    const timeoutMs = Math.max(5000, Math.min(Number(cfg().askTimeoutMs ?? 30000) || 30000, 600000))
-    const autoAllow = (cfg().onTimeout ?? 'deny') === 'allow'
+    const timeoutMs = Math.max(5000, Math.min(Number(effective.askTimeoutMs ?? 30000) || 30000, 600000))
+    const autoAllow = (effective.onTimeout ?? 'deny') === 'allow'
     const autoAction = autoAllow ? '放行' : '拒绝'
     const timer = new Promise((_, reject) => setTimeout(
       () => reject(Object.assign(new Error('timeout'), { code: 'NET_CONSENT_TIMEOUT' })),
@@ -374,7 +431,8 @@ export function apply(ctx, config) {
     try { verdict = classify(exec, cfg()) } catch { verdict = null }
     if (!verdict || !verdict.network) return next()
 
-    const current = cfg()
+    const sessionId = exec.agent?.session?.id ?? exec.agent?.id
+    const current = cfgFor(sessionId === undefined ? undefined : String(sessionId))
     const layer = verdict.kind === 'shell' ? 'shell' : 'tool'
     const policy = normalizePolicy(layer === 'shell' ? current.shellMode : current.mode, 'ask')
     if (policy === 'allow') return next()
@@ -428,6 +486,7 @@ export function apply(ctx, config) {
         purpose: current.purposes === false ? '' : purposeOf(exec.agent),
         signal: exec.signal,
         callId: exec.callId,
+        effective: current,
       })
     } finally {
       inFlight.delete(askId)
@@ -474,6 +533,7 @@ export function apply(ctx, config) {
       auditRetentionDays: Number(current.auditRetentionDays ?? 30),
       allowlist: (current.allowlist ?? []).map(String),
       purposes: current.purposes !== false,
+      sessionOverrides: { ...sessionOverrides },
       stats: { asked: stats.asked, allowed: stats.allowed, denied: stats.denied },
       version,
     }
@@ -505,6 +565,29 @@ export function apply(ctx, config) {
     if (request.method === 'POST') {
       let patch
       try { patch = await request.json() } catch { return jsonResponse(400, { error: 'bad json' }) }
+
+      // Session-scoped override: { sessionId, override } where override is a
+      // partial SESSION_WRITABLE object; null clears the override so the
+      // session falls back to the panel defaults.
+      if (patch && typeof patch === 'object' && 'sessionId' in patch) {
+        const id = String(patch.sessionId ?? '')
+        if (!id) return jsonResponse(400, { error: 'sessionId required' })
+        const override = patch.override === null || patch.override === undefined
+          ? null
+          : sanitizeSessionOverride(patch.override)
+        if (patch.override !== null && patch.override !== undefined && override === null) {
+          return jsonResponse(400, { error: 'no valid override keys' })
+        }
+        if (override === null) delete sessionOverrides[id]
+        else sessionOverrides[id] = override
+        if (Object.keys(sessionOverrides).length > MAX_SESSION_OVERRIDES) {
+          const keys = Object.keys(sessionOverrides)
+          for (const k of keys.slice(0, keys.length - MAX_SESSION_OVERRIDES)) delete sessionOverrides[k]
+        }
+        const ok = await saveSessionOverrides(sessionOverrides)
+        return jsonResponse(ok ? 200 : 500, { ...snapshot(), saved: ok })
+      }
+
       const next = {}
       for (const key of WRITABLE) if (key in (patch ?? {})) next[key] = patch[key]
       for (const key of ['mode', 'shellMode']) {
