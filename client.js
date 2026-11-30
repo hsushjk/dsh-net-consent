@@ -59,14 +59,6 @@ window.__ModuleLoader__.load({
     const policyOf = value => (value === 'allow' || value === 'deny' ? value : 'ask')
     const labelOf = value => (POLICY.find(([key]) => key === policyOf(value)) ?? POLICY[1])[1]
 
-    // Per-session override stored on the Host, keyed by session id.
-    const SESSION_WRITABLE = ['mode', 'shellMode', 'allowLocal', 'askTimeoutMs', 'onTimeout', 'purposes']
-    const effectiveFor = (value, sessionId) => {
-      if (!value || sessionId === undefined || sessionId === null) return value
-      const override = value.sessionOverrides?.[String(sessionId)]
-      return override ? { ...value, ...override } : value
-    }
-
     const TIMEOUTS = [
       ['15000', '15 秒'], ['30000', '30 秒'], ['60000', '1 分钟'],
       ['180000', '3 分钟'], ['600000', '10 分钟'],
@@ -74,19 +66,34 @@ window.__ModuleLoader__.load({
     const TIMEOUT_ACTIONS = [['deny', '自动拒绝'], ['allow', '自动放行']]
     const RETENTIONS = [['7', '7 天'], ['30', '30 天'], ['90', '90 天'], ['0', '永久保留']]
 
-    const S = {
-      pill: (on) => ({
+    // Pill tones: allow = green, ask = blue, deny = red.
+    const TONE = {
+      allow: { border: 'rgba(103,194,58,0.55)', bg: 'rgba(103,194,58,0.14)', fg: 'rgb(103,194,58)', word: '放行' },
+      ask: { border: 'rgba(64,158,255,0.55)', bg: 'rgba(64,158,255,0.14)', fg: 'rgb(64,158,255)', word: '询问' },
+      deny: { border: 'rgba(245,108,108,0.6)', bg: 'rgba(245,108,108,0.16)', fg: 'rgb(245,108,108)', word: '拒绝' },
+    }
+    const toneFor = (mode, shellMode) => {
+      if (mode === 'deny' || shellMode === 'deny') return 'deny'
+      if (mode === 'ask' || shellMode === 'ask') return 'ask'
+      return 'allow'
+    }
+    const pillStyle = (tone) => {
+      const t = TONE[tone]
+      return {
         display: 'inline-flex', alignItems: 'center', gap: 6,
         height: 28, padding: '0 10px', borderRadius: 14, cursor: 'pointer',
-        border: '1px solid ' + (on ? 'rgba(64,158,255,0.55)' : 'rgba(128,128,128,0.35)'),
-        background: on ? 'rgba(64,158,255,0.14)' : 'transparent',
-        color: on ? 'rgb(64,158,255)' : 'inherit',
+        border: '1px solid ' + t.border,
+        background: t.bg,
+        color: t.fg,
         fontSize: 12, lineHeight: '26px', whiteSpace: 'nowrap', userSelect: 'none',
         fontFamily: 'inherit',
-      }),
-      dot: (on) => ({
+      }
+    }
+
+    const S = {
+      dot: (tone) => ({
         width: 7, height: 7, borderRadius: 4,
-        background: on ? 'rgb(64,158,255)' : 'rgba(128,128,128,0.6)',
+        background: TONE[tone] ? TONE[tone].fg : 'rgba(128,128,128,0.6)',
       }),
       page: { padding: '24px 28px', maxWidth: 680, fontSize: 13, lineHeight: 1.6 },
       h1: { fontSize: 16, fontWeight: 600, margin: '0 0 4px' },
@@ -120,35 +127,39 @@ window.__ModuleLoader__.load({
       const [value, error] = useStore()
       // session scope: the renderer injects sessionId for session-scoped slots.
       const sessionId = props?.sessionId
-      const effective = effectiveFor(value, sessionId)
-      const mode = policyOf(effective?.mode)
-      const shellMode = policyOf(effective?.shellMode)
-      const on = mode !== 'allow' || shellMode !== 'allow'
       const override = value?.sessionOverrides?.[String(sessionId)]
       const scoped = override != null
+      const mode = policyOf(override?.mode ?? value?.mode)
+      const shellMode = policyOf(override?.shellMode ?? value?.shellMode)
+      const tone = toneFor(mode, shellMode)
       const title = value
         ? (scoped
-          ? `本会话覆盖：工具 ${labelOf(mode)} · 命令行 ${labelOf(shellMode)}。点击循环切换，长按/双击恢复跟随默认。`
-          : `工具 ${labelOf(mode)} · 命令行 ${labelOf(shellMode)}；本次已询问 ${value?.stats?.asked ?? 0} 次。点击开启本会话审查。`)
+          ? `本会话覆盖：工具 ${labelOf(mode)} · 命令行 ${labelOf(shellMode)}。点击循环切换，双击恢复跟随默认。`
+          : `跟随默认：工具 ${labelOf(mode)} · 命令行 ${labelOf(shellMode)}；本次已询问 ${value?.stats?.asked ?? 0} 次。点击固定为本会话询问。`)
         : (error || '正在读取联网审查状态…')
       const cycle = useCallback(() => {
         if (sessionId === undefined || sessionId === null) {
           // No session context (should not happen): fall back to the global toggle.
-          const next = on ? 'allow' : 'ask'
+          const next = tone === 'allow' ? 'ask' : 'allow'
           store.patch({ mode: next, shellMode: next })
           return
         }
         const id = String(sessionId)
-        const current = value?.sessionOverrides?.[id]
-        const curMode = policyOf(current?.mode ?? value?.mode)
-        const curShell = policyOf(current?.shellMode ?? value?.shellMode)
-        const following = current == null || (curMode === policyOf(value?.mode) && curShell === policyOf(value?.shellMode))
-        // Cycle: follow default → this session ask → this session allow → this session deny → follow default.
-        const nextFollowing = following ? { mode: 'ask', shellMode: 'ask' }
-          : curMode !== 'allow' ? { mode: 'allow', shellMode: curShell === 'ask' ? 'allow' : curShell }
-          : { mode: 'deny', shellMode: 'deny' }
-        store.patch({ sessionId: id, override: following ? nextFollowing : null })
-      }, [value, on, sessionId])
+        // Cycle per session: follow default → ask → allow → deny → follow default.
+        // Position is decided by whether an override EXISTS (and what it pins),
+        // never by comparing override values with the global default — when the
+        // global default already equals the override, value-comparison would pin
+        // the toggle on that step forever (e.g. global ask + override ask).
+        if (!scoped) {
+          store.patch({ sessionId: id, override: { mode: 'ask', shellMode: 'ask' } })
+        } else if (mode !== 'allow') {
+          store.patch({ sessionId: id, override: { mode: 'allow', shellMode: 'allow' } })
+        } else if (mode !== 'deny') {
+          store.patch({ sessionId: id, override: { mode: 'deny', shellMode: 'deny' } })
+        } else {
+          store.patch({ sessionId: id, override: null })
+        }
+      }, [value, scoped, mode, sessionId])
       const reset = useCallback(() => {
         if (sessionId === undefined || sessionId === null) return
         store.patch({ sessionId: String(sessionId), override: null })
@@ -158,13 +169,12 @@ window.__ModuleLoader__.load({
         onClick: cycle,
         onDoubleClick: reset,
         title,
-        style: S.pill(on || scoped),
-        'aria-pressed': on || scoped,
+        style: pillStyle(tone),
+        'aria-pressed': scoped,
       },
-        h('span', { style: S.dot(on || scoped) }),
+        h('span', { style: S.dot(tone) }),
         h('span', null, '联网审查'),
-        h('span', { style: { opacity: on || scoped ? 0.85 : 0.55 } },
-          scoped ? (on ? '会话开' : '会话关') : (on ? '开' : '关')),
+        h('span', { style: { opacity: 0.85 } }, `${TONE[tone].word}${scoped ? '·会话' : ''}`),
       )
     }
 
