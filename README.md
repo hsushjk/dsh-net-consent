@@ -1,9 +1,11 @@
 # dsh-net-consent
 
+联网闸门：会话里 Agent 发起的联网，都要用户来批准
+
 [![DSH 插件](https://img.shields.io/badge/DeepSeek%20Harness%20Plugin-0078d6)]()
 [![平台](https://img.shields.io/badge/Linux-Windows-fcc624)]()
 
-联网闸门：会话里 Agent 发起的联网，都要用户来批准
+![](./1.png)
 
 ## 使用场景
 
